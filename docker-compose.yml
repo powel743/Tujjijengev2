@@ -1,0 +1,99 @@
+##version: '3.8'
+
+services:
+  # 1. The 'Safety' Layer: PostgreSQL 16
+  # strict isolation capabilities for RLS (Row-Level Security)
+  postgres:
+    image: postgres:16-alpine
+    container_name: tujijenge_postgres
+    environment:
+      POSTGRES_USER: tujijenge
+      POSTGRES_PASSWORD: dev_password
+      POSTGRES_DB: tujijenge_dev
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - tujijenge_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tujijenge -d tujijenge_dev"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 2. The 'Speed' Layer: Redis 7.2
+  # Powering BullMQ for guaranteed transaction notifications
+  redis:
+    image: redis:7.2-alpine
+    container_name: tujijenge_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - tujijenge_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 3. Backend API (Node.js 22 LTS)
+  # Fastify + Prisma + Zod
+  backend:
+    build:
+      context: ./backend
+      target: development
+    container_name: tujijenge_backend
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://tujijenge:dev_password@postgres:5432/tujijenge_dev?schema=public
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    volumes:
+      - ./backend:/app
+      - /app/node_modules
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - tujijenge_network
+    command: npm run dev
+
+  # 4. Frontend (React 18 + Vite)
+  # Shadcn/ui + TanStack Query
+  frontend:
+    build:
+      context: ./frontend
+      target: development
+    container_name: tujijenge_frontend
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: http://localhost:3000
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    networks:
+      - tujijenge_network
+    command: npm run dev
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  tujijenge_network:
+    driver: bridge
+
+
+#Version Pinning: We explicitly use postgres:16-alpine and redis:7.2-alpine  to match the DigitalOcean Managed Database versions. This ensures that our local development environment closely mirrors production, minimizing "it works on my machine" issues.
+#Health Checks: Added healthcheck clauses. The backend will not attempt to start until the database is actually ready to accept connections. This prevents "connection refused" crash loops during startup.
+#Network Isolation: All services communicate over a custom bridge network tujijenge_network rather than the default bridge, improving security and DNS resolution.

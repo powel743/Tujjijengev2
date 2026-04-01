@@ -1,0 +1,40 @@
+# Dependency directories
+node_modules
+npm-debug.log
+yarn-error.log
+pnpm-debug.log
+
+# Build outputs
+dist
+build
+coverage
+
+# Environment variables (CRITICAL SECURITY)
+.env
+.env.production
+.env.development
+.env.test
+.env.local
+
+# Version control
+.git
+.gitignore
+.gitattributes
+
+# IDE settings
+.vscode
+.idea
+*.swp
+*.swo
+
+# Documentation & Tests (Keep image slim)
+README.md
+*.md
+test
+tests
+__tests__
+docs
+
+# System files
+.DS_Store
+Thumbs.db

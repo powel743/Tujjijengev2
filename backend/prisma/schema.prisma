@@ -1,0 +1,284 @@
+// backend/prisma/schema.prisma
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------
+// 1. MULTI-TENANCY CORE
+// ---------------------------------------------------------
+
+model Tenant {
+  id                String   @id @default(uuid())
+  name              String
+  slug              String   @unique // e.g., "stima-sacco"
+
+  // White-Label Config
+  primaryColor      String   @default("#1E40AF") // Default Blue
+  secondaryColor    String   @default("#10B981") // Default Green
+  logoUrl           String?
+
+  // ── M-Pesa Credentials (per-SACCO — moved from .env) ──────────────────────
+  // Each SACCO has its own Paybill registered with Safaricom.
+  // STK Push and B2C require credentials specific to that Paybill.
+  // Stored here so the Super Admin portal can onboard SACCOs without code changes.
+  // Falls back to .env values in development/sandbox if null.
+  mpesaPaybill             String?  // e.g. "4067844" — the SACCO's Paybill number
+  mpesaPasskey             String?  // From Daraja portal — unique per Paybill
+  mpesaConsumerKey         String?  // From Daraja app — OAuth2 client ID
+  mpesaConsumerSecret      String?  // From Daraja app — OAuth2 client secret
+  mpesaInitiatorName       String?  // Daraja API user — for B2C disbursements
+  mpesaInitiatorPassword   String?  // Daraja API password — for B2C disbursements
+  mpesaB2CShortcode        String?  // Usually same as Paybill — sometimes differs
+
+  // ── Paystack ──────────────────────────────────────────────────────────────
+  paystackPublicKey        String?  // pk_live_... — shown on frontend
+  paystackSecretKey        String?  // sk_live_... — used server-side only
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  // Relations
+  users             User[]
+  groups            Group[]
+  transactions      Transaction[]
+  auditLogs         AuditLog[]
+
+  @@map("tenants")
+}
+
+// ---------------------------------------------------------
+// 2. USER MANAGEMENT
+// ---------------------------------------------------------
+
+enum UserRole {
+  SUPER_ADMIN      // Tujijenge Staff
+  SACCO_ADMIN      // SACCO Staff
+  ORGANIZER        // Chama Leader
+  MEMBER           // End User
+}
+
+model User {
+  id              String    @id @default(uuid())
+  tenantId        String
+
+  // Login / Identity
+  email           String?   // Optional for members who only use phone
+  phone           String    // Primary ID for members (Kenyan context)
+  passwordHash    String?   // Nullable (Members might use OTP/WhatsApp only)
+
+  firstName       String
+  lastName        String
+  role            UserRole  @default(MEMBER)
+
+  isActive        Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+
+  // Relations
+  tenant          Tenant         @relation(fields: [tenantId], references: [id])
+  memberships     Member[]       // User can belong to multiple chamas
+  auditLogs       AuditLog[]
+  refreshTokens   RefreshToken[]
+
+  @@unique([tenantId, phone]) // Phone must be unique PER SACCO
+  @@map("users")
+}
+
+// ---------------------------------------------------------
+// 3. CHAMA (GROUP) LOGIC
+// ---------------------------------------------------------
+
+enum GroupType {
+  MGR        // Merry-Go-Round
+  WELFARE    // Emergency Fund
+  CUSTOM     // Investment/Other
+}
+
+model Group {
+  id              String    @id @default(uuid())
+  tenantId        String
+
+  name            String
+  type            GroupType
+  description     String?
+
+  // Financial Rules
+  contributionAmount Decimal @db.Decimal(15, 2)
+  cycleDurationDays  Int     @default(30) // e.g., 7 for weekly
+
+  isActive        Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+
+  // Relations
+  tenant          Tenant         @relation(fields: [tenantId], references: [id])
+  members         Member[]
+  transactions    Transaction[]
+  cycles          PaymentCycle[]
+
+  @@map("groups")
+}
+
+// Join Table: User <-> Group
+model Member {
+  id              String   @id @default(uuid())
+  groupId         String
+  userId          String
+  memberNumber    String   @unique // M-Pesa BillRefNumber — used to identify payer
+
+  joinedAt        DateTime @default(now())
+
+  // Financial Standing
+  walletBalance   Decimal  @default(0) @db.Decimal(15, 2)
+
+  // Reputation (The "Carrot")
+  reputationScore Int      @default(0) // 0-1000
+
+  // Relations
+  group           Group          @relation(fields: [groupId], references: [id])
+  user            User           @relation(fields: [userId], references: [id])
+  loans           Loan[]
+  reputationLogs  ReputationLog[]
+
+  @@unique([groupId, userId])
+  @@map("members")
+}
+
+// ---------------------------------------------------------
+// 4. FINANCIAL ENGINE (The "Trust" Layer)
+// ---------------------------------------------------------
+
+enum PaymentMethod {
+  MPESA
+  CARD
+  MANUAL
+}
+
+enum TransactionStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
+model Transaction {
+  id                String            @id @default(uuid())
+  tenantId          String
+  groupId           String
+  memberId          String?           // Nullable (e.g., external deposit)
+
+  // Money
+  amount            Decimal           @db.Decimal(15, 2)
+  fee               Decimal           @default(0) @db.Decimal(10, 2)
+
+  // Context
+  type              String            // CONTRIBUTION, LOAN_PAYMENT, MGR_PAYOUT, WITHDRAWAL, LOAN
+  status            TransactionStatus @default(PENDING)
+
+  // Gateway Details
+  paymentMethod     PaymentMethod
+  gatewayReference  String            // M-Pesa Code (e.g., QGH12X5K9)
+  gatewayResponse   Json?             // Full webhook payload for audit
+
+  createdAt         DateTime          @default(now())
+
+  // Relations
+  tenant            Tenant @relation(fields: [tenantId], references: [id])
+  group             Group  @relation(fields: [groupId],  references: [id])
+
+  @@index([tenantId, createdAt]) // Optimized for Reporting
+  @@map("transactions")
+}
+
+model PaymentCycle {
+  id          String    @id @default(uuid())
+  groupId     String
+
+  startDate   DateTime
+  endDate     DateTime?
+
+  // MGR Specifics
+  potAmount   Decimal   @default(0) @db.Decimal(15, 2)
+  isCompleted Boolean   @default(false)
+
+  group       Group     @relation(fields: [groupId], references: [id])
+
+  @@map("payment_cycles")
+}
+
+model Loan {
+  id              String   @id @default(uuid())
+  memberId        String
+
+  amountPrincipal Decimal  @db.Decimal(15, 2)
+  amountInterest  Decimal  @db.Decimal(15, 2)
+  amountRepaid    Decimal  @default(0) @db.Decimal(15, 2)
+
+  dueDate         DateTime
+  isDefaulted     Boolean  @default(false)
+  isFullyPaid     Boolean  @default(false)
+
+  member          Member   @relation(fields: [memberId], references: [id])
+
+  @@map("loans")
+}
+
+// ---------------------------------------------------------
+// 5. REPUTATION & AUDIT
+// ---------------------------------------------------------
+
+model ReputationLog {
+  id        String   @id @default(uuid())
+  memberId  String
+
+  change    Int      // e.g., +5 or -20
+  reason    String   // "On-time payment", "Late penalty"
+
+  createdAt DateTime @default(now())
+
+  member    Member   @relation(fields: [memberId], references: [id])
+
+  @@map("reputation_logs")
+}
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  tenantId  String
+  actorId   String   // Who did it?
+
+  action    String   // "APPROVE_LOAN", "REMOVE_MEMBER"
+  details   Json?    // Old vs New values
+
+  createdAt DateTime @default(now())
+
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  actor     User     @relation(fields: [actorId],  references: [id])
+
+  @@map("audit_logs")
+}
+
+// ---------------------------------------------------------
+// 6. REFRESH TOKENS
+// ---------------------------------------------------------
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  tenantId  String
+
+  tokenHash String   @unique  // SHA-256 hash — raw token never stored
+  familyId  String            // Groups all tokens from one login session (theft detection)
+  isRevoked Boolean  @default(false)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([familyId])  // Family revocation on reuse detection
+  @@index([userId])    // Revoke all on logout-all
+  @@index([expiresAt]) // Cleanup job index
+  @@map("refresh_tokens")
+}
